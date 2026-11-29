@@ -70,8 +70,27 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
     messageTe,
     cropNameEn,
     cropNameTe,
+    cropSource,
+    cropNoticeEn,
+    cropNoticeTe,
     isDemoSample = false,
   } = scanData;
+
+  // 'user_selected' = the crop name is the farmer's own pick on the scan screen, not something
+  // the AI recognised in the photo -- label it that way so it's never read as an identification.
+  const isUserSelectedCrop = cropSource === 'user_selected';
+  const selectedCropPrefix = language === 'en' ? 'Selected crop: ' : 'ఎంచుకున్న పంట: ';
+  const cropNotice = language === 'en' ? cropNoticeEn : cropNoticeTe || cropNoticeEn;
+  const cropNoticeCard = cropNotice ? (
+    <div className="card" style={{ borderLeft: '4px solid #F57C00', background: '#FFF8E1' }}>
+      <h4 className="card-title" style={{ color: '#E65100' }}>
+        ⚠️ {language === 'en' ? 'Check the crop' : 'పంటను సరిచూసుకోండి'}
+      </h4>
+      <p className="card-body" style={{ color: '#5D4037', fontSize: '13px', lineHeight: '1.5' }}>
+        {cropNotice}
+      </p>
+    </div>
+  ) : null;
 
   const [selectedCropId, setSelectedCropId] = useState<string | undefined>(cropId);
   const [selectedDiseaseId, setSelectedDiseaseId] = useState<string | undefined>(diseaseId);
@@ -433,6 +452,10 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
       titleText = t('offlineModeBadge');
     }
 
+    if (secondaryTitle && isUserSelectedCrop) {
+      secondaryTitle = selectedCropPrefix + secondaryTitle;
+    }
+
     const explanationText =
       language === 'en'
         ? messageEn || (isOffline ? t('offlineAiNotice') : isHealthy ? t('healthyCropDesc') : isAbiotic ? t('abioticStressDesc') : isNutrient ? t('nutrientDeficiencyDesc') : isUnsupported ? t('unsupportedCropDesc') : isUnclear ? t('unclearDesc') : t('notCropDesc'))
@@ -459,6 +482,8 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
 
           <h2 className="disease-title">{titleText}</h2>
           {secondaryTitle && <h3 className="disease-title-secondary">{secondaryTitle}</h3>}
+
+          {cropNoticeCard}
 
           <div className="card unrecognized-card">
             <h4 className="card-title">
@@ -684,10 +709,15 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
           )}
         </div>
 
-        <span className="crop-label">{language === 'en' ? crop.name_en : crop.name_te}</span>
+        <span className="crop-label">
+          {isUserSelectedCrop && crop.id === cropId ? selectedCropPrefix : ''}
+          {language === 'en' ? crop.name_en : crop.name_te}
+        </span>
         <h2 className="disease-title">
           {language === 'en' ? disease.name_en : disease.name_te}
         </h2>
+
+        {crop.id === cropId && cropNoticeCard}
 
         {diseaseKnowledge && (
           <p className="pathogen-text">

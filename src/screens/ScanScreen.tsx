@@ -1,6 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { useLanguage } from '../contexts/LanguageContext';
-import { detectDisease, isAiLiveDiagnosisEnabled, type DetectionResult } from '../lib/detection';
+import { detectDisease, isAiLiveDiagnosisEnabled, type DetectionResult, type CropSource } from '../lib/detection';
 import { SAMPLE_CROP_IMAGE } from '../lib/mockData';
 import { compressImage, validateImageFile } from '../lib/imageUtils';
 import type { DetectionFailureReason } from '../types/database';
@@ -19,6 +19,11 @@ export interface ScanResultData {
   messageTe?: string;
   cropNameEn?: string;
   cropNameTe?: string;
+  /** See CropSource in lib/detection.ts -- 'user_selected' means the crop name is the
+   * farmer's own pick, NOT something the AI recognised in the photo. */
+  cropSource?: CropSource;
+  cropNoticeEn?: string;
+  cropNoticeTe?: string;
   isDemoSample?: boolean;
   isCachedResult?: boolean;
   cachedAt?: string;
@@ -114,6 +119,9 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({ onScanComplete, onBack, 
           cropNameEn: result.cropNameEn,
           cropNameTe: result.cropNameTe,
           cropId: result.cropId,
+          cropSource: result.cropSource,
+          cropNoticeEn: result.cropNoticeEn,
+          cropNoticeTe: result.cropNoticeTe,
           isDemoSample: result.isDemoSample,
           diagnosticTier: tier,
           normalizedDiagnosis: result.normalizedDiagnosis,
@@ -126,6 +134,9 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({ onScanComplete, onBack, 
           diseaseId: result.diseaseId,
           cropNameEn: result.cropNameEn,
           cropNameTe: result.cropNameTe,
+          cropSource: result.cropSource,
+          cropNoticeEn: result.cropNoticeEn,
+          cropNoticeTe: result.cropNoticeTe,
           isDemoSample: result.isDemoSample,
           diagnosticTier: tier,
           normalizedDiagnosis: result.normalizedDiagnosis,

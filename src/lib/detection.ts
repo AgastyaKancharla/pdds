@@ -4,9 +4,31 @@ import type { UrgencyColor, DetectionFailureReason } from '../types/database';
 import type { DiagnosticTier, NormalizedDiagnosis } from './ai/types';
 import { validateAndNormalizeAiResponse, createFallbackDiagnosis } from './ai/validator';
 import { hasOnDeviceModel, classifyWithOnDeviceModel } from './ai/onDeviceRegistry';
-import { getCropKnowledge } from './knowledge';
+import { getCropKnowledge, getAllSupportedCrops } from './knowledge';
 
-export interface DetectionSuccess {
+/**
+ * Where the crop name on a result came from:
+ *  - 'user_selected': the farmer picked it on the "Which crop is this?" screen and a per-crop
+ *    on-device model was run on that assumption. The on-device models CANNOT tell what plant
+ *    a photo shows (they have no "not this crop" class), so the UI must never present this
+ *    as an identification.
+ *  - 'ai_identified': the general cloud AI looked at the photo and named the plant itself.
+ */
+export type CropSource = 'user_selected' | 'ai_identified';
+
+/** Fields shared by every detection result describing how trustworthy the crop name is. */
+interface CropProvenanceFields {
+  cropSource?: CropSource;
+  /**
+   * Optional bilingual notice the result screen shows prominently, e.g. "You picked
+   * Groundnut, but this photo doesn't look like Groundnut" or "couldn't double-check the
+   * plant". Absent when there's nothing to warn about.
+   */
+  cropNoticeEn?: string;
+  cropNoticeTe?: string;
+}
+
+export interface DetectionSuccess extends CropProvenanceFields {
   detected: true;
   cropId: string;
   diseaseId: string;
@@ -18,7 +40,7 @@ export interface DetectionSuccess {
   normalizedDiagnosis?: NormalizedDiagnosis;
 }
 
-export interface DetectionFailure {
+export interface DetectionFailure extends CropProvenanceFields {
   detected: false;
   reason: DetectionFailureReason;
   messageEn: string;
@@ -224,11 +246,19 @@ async function readGatewayErrorBody(error: unknown): Promise<GatewayErrorBody | 
 /**
  * A top on-device prediction below this confidence is treated as "not sure enough" and
  * falls through to the cloud gateway instead. Not a measured threshold -- these models have
- * no accuracy baseline against real AP field photos yet -- just a conservative placeholder
- * above random-chance for their (small, 4-6 class) output spaces. Revisit once real usage
- * data exists.
+ * no accuracy baseline against real AP field photos yet. Raised from 0.5 on 2026-11-29 after
+ * a real non-groundnut leaf photo scanned with "Groundnut" selected came back "healthy":
+ * with only 4-6 classes and softmax output, 0.5 was far too easy to clear on a photo the
+ * model was never trained to see. Revisit once real usage data exists.
  */
-const ON_DEVICE_CONFIDENCE_THRESHOLD = 0.5;
+const ON_DEVICE_CONFIDENCE_THRESHOLD = 0.7;
+
+/**
+ * The top prediction must also beat the runner-up by at least this much. Two classes close
+ * together (e.g. 0.72 vs 0.25 is fine, 0.55 vs 0.40 is not) means the model is torn, which
+ * is exactly what tends to happen on photos outside its training data.
+ */
+const ON_DEVICE_MIN_MARGIN = 0.2;
 
 /**
  * Runs the crop's on-device TFLite classifier when one exists and the farmer told us which
@@ -242,7 +272,9 @@ async function runOnDeviceDetection(cropId: string, imageUri: string): Promise<D
     if (!predictions || predictions.length === 0) return null;
 
     const top = predictions[0];
+    const runnerUpConfidence = predictions[1]?.confidence ?? 0;
     if (top.confidence < ON_DEVICE_CONFIDENCE_THRESHOLD) return null;
+    if (top.confidence - runnerUpConfidence < ON_DEVICE_MIN_MARGIN) return null;
 
     const crop = getCropKnowledge(cropId);
     const cropNameEn = crop?.name_en;
@@ -292,6 +324,115 @@ async function runOnDeviceDetection(cropId: string, imageUri: string): Promise<D
     console.warn('[HereForNature] On-device classification error, falling back to cloud gateway:', err);
     return null;
   }
+}
+
+type CropCheckVerdict = 'match' | 'mismatch' | 'unknown';
+
+function normalizeCropName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z]/g, '');
+}
+
+/** Maps a free-text crop name from the cloud AI (e.g. "Paddy", "Groundnut") to a catalog id. */
+function findCatalogCropIdByName(cropNameEn?: string): string | undefined {
+  if (!cropNameEn) return undefined;
+  const wanted = normalizeCropName(cropNameEn);
+  if (!wanted) return undefined;
+  const crops = [...getAllSupportedCrops(), ...MOCK_CROPS];
+  for (const crop of crops) {
+    const parts = crop.name_en.split('/').map(normalizeCropName).filter(Boolean);
+    if (parts.includes(wanted) || normalizeCropName(crop.name_en) === wanted) return crop.id;
+  }
+  return undefined;
+}
+
+/**
+ * Decides whether the cloud AI's look at the photo agrees with the crop the farmer picked.
+ * Only says 'mismatch' when the cloud gave a clear, different answer -- anything vague
+ * (unavailable, unusable image, a crop name we can't map) is 'unknown', not a mismatch.
+ */
+function compareCloudCropWithSelection(cloud: DetectionResult, selectedCropId: string): CropCheckVerdict {
+  if (!cloud.detected) {
+    if (cloud.reason === 'provider_unavailable') return 'unknown';
+    if (cloud.reason === 'not_crop') return 'mismatch';
+    // 'unsupported_crop' status = the plant isn't any crop in the catalog, so it can't be the
+    // selected one. (The same failure reason is also used for 'unsupported_disease', where the
+    // crop WAS recognized, so the normalized status is what's checked here.)
+    if (cloud.normalizedDiagnosis?.status === 'unsupported_crop') return 'mismatch';
+  }
+
+  const cloudCropId = cloud.cropId || findCatalogCropIdByName(cloud.cropNameEn);
+  if (!cloudCropId) return 'unknown';
+  return cloudCropId === selectedCropId ? 'match' : 'mismatch';
+}
+
+function cropNamesFor(cropId: string): { en: string; te: string } {
+  const crop = getCropKnowledge(cropId) || MOCK_CROPS.find((c) => c.id === cropId);
+  return { en: crop?.name_en || cropId, te: crop?.name_te || crop?.name_en || cropId };
+}
+
+/** The on-device result, shown as-is but clearly marked as resting on the farmer's crop pick. */
+function markCropUnverified(onDeviceResult: DetectionResult, selectedCropId: string): DetectionResult {
+  const picked = cropNamesFor(selectedCropId);
+  return {
+    ...onDeviceResult,
+    cropSource: 'user_selected',
+    cropNoticeEn: `You picked ${picked.en}. The app could not double-check that this photo really is ${picked.en} (no internet, or the online check was unavailable), so this result assumes it is. If the plant is not ${picked.en}, ignore this result and scan again with the right crop or "Not Sure".`,
+    cropNoticeTe: `మీరు ${picked.te} ఎంచుకున్నారు. ఈ ఫోటో నిజంగా ${picked.te} అని యాప్ తనిఖీ చేయలేకపోయింది (ఇంటర్నెట్ లేదు, లేదా ఆన్‌లైన్ తనిఖీ అందుబాటులో లేదు), కాబట్టి ఈ ఫలితం అది ${picked.te} అని భావించి ఇవ్వబడింది. మొక్క ${picked.te} కాకపోతే, ఈ ఫలితాన్ని పట్టించుకోకండి — సరైన పంట లేదా "తెలియదు" ఎంచుకుని మళ్లీ స్కాన్ చేయండి.`,
+  };
+}
+
+/**
+ * Second opinion on WHICH PLANT this is, before a per-crop on-device result is shown.
+ *
+ * Why: each on-device model only knows its own crop's 4-6 classes and has no "not this crop"
+ * class, so a photo of any other plant gets forced into one of them -- on 2026-11-29 a
+ * non-groundnut leaf with visible yellowing, scanned with "Groundnut" selected, came back
+ * "Groundnut — Crop Appears Healthy". The cloud AI identifies the plant independently (it
+ * doesn't use cropHint), so it's asked to confirm:
+ *  - cloud agrees it's the selected crop -> on-device result shown (unchanged diagnosis).
+ *  - cloud clearly says it's something else / not a crop -> the cloud's result is shown
+ *    instead, with a notice explaining the selected crop's model wasn't used.
+ *  - cloud unavailable (offline, paused, daily limit, error) or vague -> on-device result
+ *    shown, with a notice that the plant couldn't be double-checked.
+ *
+ * Trade-off: an online on-device scan now also uses one of the farmer's daily cloud scans.
+ * When the daily limit is reached, the check is simply skipped (third case above).
+ */
+async function confirmCropWithCloud(
+  onDeviceResult: DetectionResult,
+  selectedCropId: string,
+  base64: string | undefined
+): Promise<DetectionResult> {
+  if (!aiLiveDiagnosisEnabled || !base64 || !supabase) {
+    return markCropUnverified(onDeviceResult, selectedCropId);
+  }
+
+  const cloud = await runCloudDetection(base64, selectedCropId);
+  const verdict = compareCloudCropWithSelection(cloud, selectedCropId);
+
+  if (verdict === 'match') {
+    return { ...onDeviceResult, cropSource: 'user_selected' };
+  }
+
+  if (verdict === 'mismatch') {
+    const picked = cropNamesFor(selectedCropId);
+    const seenEn = cloud.cropNameEn && cloud.cropId !== selectedCropId ? cloud.cropNameEn : undefined;
+    const seenTe = cloud.cropNameTe || seenEn;
+    return {
+      ...cloud,
+      cropSource: 'ai_identified',
+      cropNoticeEn:
+        `You picked ${picked.en}, but this photo does not look like ${picked.en}` +
+        (seenEn ? ` — it looks more like ${seenEn}` : '') +
+        `. The ${picked.en} model was not used; this is the general AI check instead.`,
+      cropNoticeTe:
+        `మీరు ${picked.te} ఎంచుకున్నారు, కానీ ఈ ఫోటో ${picked.te} లాగా కనిపించడం లేదు` +
+        (seenTe ? ` — ఇది ${seenTe} లాగా కనిపిస్తోంది` : '') +
+        `. ${picked.te} మోడల్ ఉపయోగించలేదు; బదులుగా సాధారణ AI తనిఖీ ఫలితం చూపిస్తున్నాం.`,
+    };
+  }
+
+  return markCropUnverified(onDeviceResult, selectedCropId);
 }
 
 export async function detectDisease(
@@ -363,9 +504,13 @@ export async function detectDisease(
   // aiLiveDiagnosisEnabled -- it's free, instant, and works offline regardless of the cloud
   // gateway's state. Falls through to the cloud gateway below when no model is registered for
   // this crop, the top prediction isn't confident enough, or the farmer skipped crop selection.
+  //
+  // A confident on-device answer is NOT trusted blindly: the per-crop models can't tell what
+  // plant a photo shows, so confirmCropWithCloud asks the general AI whether this really is
+  // the selected crop before the result is shown (see its doc comment).
   if (options?.selectedCropId && hasOnDeviceModel(options.selectedCropId)) {
     const onDeviceResult = await runOnDeviceDetection(options.selectedCropId, imageUri);
-    if (onDeviceResult) return onDeviceResult;
+    if (onDeviceResult) return confirmCropWithCloud(onDeviceResult, options.selectedCropId, base64);
   }
 
   // 2. Client-side pixel quality pre-screening
@@ -410,6 +555,17 @@ export async function detectDisease(
     };
   }
 
+  return runCloudDetection(base64, options?.selectedCropId);
+}
+
+/**
+ * Calls the cloud AI gateway (detect-crop Edge Function). ALWAYS returns a result: any
+ * unavailability (offline, no base64, gateway error, daily quota) comes back as reason
+ * 'provider_unavailable', never as a fabricated diagnosis. Callers that only want a second
+ * opinion (confirmCropWithCloud) rely on that to tell "no answer" apart from a real one.
+ * Does NOT check aiLiveDiagnosisEnabled -- callers do that first.
+ */
+async function runCloudDetection(base64: string | undefined, cropHint?: string): Promise<DetectionResult> {
   // 3. Dispatch through Supabase Edge Function Gateway
   if (base64 && supabase) {
     try {
@@ -436,7 +592,7 @@ export async function detectDisease(
           mimeType,
           // Passed through for when the gateway starts using it; the farmer's own crop
           // selection (when the on-device path above didn't handle it) is a free, useful hint.
-          cropHint: options?.selectedCropId,
+          cropHint,
         },
       });
 

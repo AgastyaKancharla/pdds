@@ -261,24 +261,148 @@ describe('Detection Layer & Removal of Fabricated Outcomes', () => {
   });
 
   describe('On-device classification (runs before the cloud gateway)', () => {
-    it('returns a disease match from the on-device model without ever calling the cloud gateway', async () => {
+    it('returns the on-device disease match once the cloud confirms the photo is the selected crop', async () => {
       vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
       vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
         { modelLabel: 'helminthosporium_leaf_blight', confidence: 0.92, mapping: { modelLabel: 'helminthosporium_leaf_blight', diseaseId: 'disease-maize-turcicumblight' } },
       ]);
       const invokeSpy = vi.mocked(supabase!.functions.invoke);
       invokeSpy.mockClear();
+      invokeSpy.mockResolvedValueOnce({
+        data: {
+          success: true,
+          rawResult: { status: 'supported_diagnosis', conditionType: 'healthy', cropId: 'crop-maize', cropNameEn: 'Maize', visualSymptoms: ['Green foliage'] },
+        },
+        error: null,
+      });
 
       const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
         selectedCropId: 'crop-maize',
       });
 
-      expect(invokeSpy).not.toHaveBeenCalled();
+      expect(invokeSpy).toHaveBeenCalledTimes(1);
       expect(result.detected).toBe(true);
       if (result.detected) {
         expect(result.cropId).toBe('crop-maize');
         expect(result.diseaseId).toBe('disease-maize-turcicumblight');
         expect(result.diagnosticTier).toBe('ai_preliminary_hypothesis');
+        expect(result.cropSource).toBe('user_selected');
+        expect(result.cropNoticeEn).toBeUndefined();
+      }
+    });
+
+    it('does NOT show the selected crop model\'s answer when the cloud says the photo is a different plant (2026-11-29 groundnut bug)', async () => {
+      // Real report: a non-groundnut leaf scanned with "Groundnut" selected came back
+      // "Groundnut — Crop Appears Healthy" because the groundnut model has no "not groundnut" class.
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.9, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+        { modelLabel: 'nutrition_deficiency', confidence: 0.05, mapping: { modelLabel: 'nutrition_deficiency', diseaseId: null } },
+      ]);
+      vi.mocked(supabase!.functions.invoke).mockResolvedValueOnce({
+        data: {
+          success: true,
+          rawResult: { status: 'unsupported_crop', cropNameEn: 'Teak', userFacingMessageEn: 'Crop not currently supported in database.' },
+        },
+        error: null,
+      });
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.detected).toBe(false);
+      if (!result.detected) {
+        expect(result.reason).toBe('unsupported_crop');
+        expect(result.reason).not.toBe('healthy');
+        expect(result.cropSource).toBe('ai_identified');
+        expect(result.cropNoticeEn).toContain('You picked Groundnut');
+        expect(result.cropNoticeEn).toContain('Teak');
+        expect(result.cropNoticeTe).toBeTruthy();
+      }
+    });
+
+    it('shows the cloud result when the cloud recognises a different catalog crop', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'rust', confidence: 0.85, mapping: { modelLabel: 'rust', diseaseId: 'disease-groundnut-rust' } },
+      ]);
+      vi.mocked(supabase!.functions.invoke).mockResolvedValueOnce({
+        data: {
+          success: true,
+          rawResult: { status: 'supported_diagnosis', cropId: 'crop-chilli', diseaseId: 'disease-chilli-leaf-curl', cropNameEn: 'Chilli', visualSymptoms: ['Upward curling'] },
+        },
+        error: null,
+      });
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.detected).toBe(true);
+      if (result.detected) {
+        expect(result.cropId).toBe('crop-chilli');
+        expect(result.diseaseId).toBe('disease-chilli-leaf-curl');
+        expect(result.cropNoticeEn).toContain('looks more like Chilli');
+      }
+    });
+
+    it('keeps the on-device result but flags it as unconfirmed when the cloud check is unavailable', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.9, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+      ]);
+      vi.mocked(supabase!.functions.invoke).mockResolvedValueOnce({ data: { success: false }, error: null });
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.detected).toBe(false);
+      if (!result.detected) {
+        expect(result.reason).toBe('healthy');
+        expect(result.cropSource).toBe('user_selected');
+        expect(result.cropNoticeEn).toContain('could not double-check');
+      }
+    });
+
+    it('skips the cloud check (and flags unconfirmed) when live AI is paused, without calling the gateway', async () => {
+      __setAiLiveDiagnosisEnabledForTests(false);
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.9, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+      ]);
+      const invokeSpy = vi.mocked(supabase!.functions.invoke);
+      invokeSpy.mockClear();
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(invokeSpy).not.toHaveBeenCalled();
+      expect(result.cropSource).toBe('user_selected');
+      expect(result.cropNoticeEn).toContain('could not double-check');
+    });
+
+    it('falls through to the cloud gateway when the top two on-device classes are too close', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.72, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+        { modelLabel: 'rust', confidence: 0.6, mapping: { modelLabel: 'rust', diseaseId: 'disease-groundnut-rust' } },
+      ]);
+      const invokeSpy = vi.mocked(supabase!.functions.invoke);
+      invokeSpy.mockClear();
+      invokeSpy.mockResolvedValueOnce({ data: { success: false }, error: null });
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(invokeSpy).toHaveBeenCalledTimes(1);
+      expect(result.detected).toBe(false);
+      if (!result.detected) {
+        // Plain cloud-unavailable fallback -- not the on-device "healthy" guess.
+        expect(result.reason).toBe('provider_unavailable');
       }
     });
 
@@ -305,12 +429,19 @@ describe('Detection Layer & Removal of Fabricated Outcomes', () => {
       ]);
       const invokeSpy = vi.mocked(supabase!.functions.invoke);
       invokeSpy.mockClear();
+      invokeSpy.mockResolvedValueOnce({
+        data: {
+          success: true,
+          rawResult: { status: 'supported_diagnosis', conditionType: 'healthy', cropId: 'crop-maize', cropNameEn: 'Maize', visualSymptoms: ['Green foliage'] },
+        },
+        error: null,
+      });
 
       const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
         selectedCropId: 'crop-maize',
       });
 
-      expect(invokeSpy).not.toHaveBeenCalled();
+      expect(invokeSpy).toHaveBeenCalledTimes(1);
       expect(result.detected).toBe(false);
       if (!result.detected) {
         expect(result.reason).toBe('unclear');
