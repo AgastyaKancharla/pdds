@@ -1,6 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { useLanguage } from '../contexts/LanguageContext';
-import { detectDisease, type DetectionResult } from '../lib/detection';
+import { detectDisease, type DetectionResult, type CropSource } from '../lib/detection';
 import { SAMPLE_CROP_IMAGE } from '../lib/mockData';
 import { compressImage, validateImageFile } from '../lib/imageUtils';
 import type { DetectionFailureReason } from '../types/database';
@@ -18,6 +18,10 @@ export interface ScanResultData {
   failureReason?: DetectionFailureReason | 'provider_unavailable';
   messageEn?: string;
   cropNameEn?: string;
+  /** See CropSource in lib/detection.ts -- set on offline on-device results, where the crop
+   * name is the farmer's pick or an offline guess, NOT something identified in the photo. */
+  cropSource?: CropSource;
+  cropNoticeEn?: string;
   isDemoSample?: boolean;
   isCachedResult?: boolean;
   cachedAt?: string;
@@ -112,6 +116,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({ onScanComplete, onBack, 
         messageEn: result.messageEn,
         cropNameEn: result.cropNameEn,
         cropId: result.cropId,
+        cropSource: result.cropSource,
+        cropNoticeEn: result.cropNoticeEn,
         isDemoSample: result.isDemoSample,
         diagnosticTier: tier,
         normalizedDiagnosis: result.normalizedDiagnosis,
@@ -123,6 +129,8 @@ export const ScanScreen: React.FC<ScanScreenProps> = ({ onScanComplete, onBack, 
         cropId: result.cropId,
         diseaseId: result.diseaseId,
         cropNameEn: result.cropNameEn,
+        cropSource: result.cropSource,
+        cropNoticeEn: result.cropNoticeEn,
         isDemoSample: result.isDemoSample,
         diagnosticTier: tier,
         normalizedDiagnosis: result.normalizedDiagnosis,

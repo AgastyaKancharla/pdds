@@ -127,6 +127,57 @@ describe('Detection Layer & Removal of Fabricated Outcomes', () => {
       }
     });
 
+    it('labels a selected-crop offline result as the farmer\'s pick, with a "could not double-check" notice (2026-11-29 groundnut bug)', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.9, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+        { modelLabel: 'rust', confidence: 0.05, mapping: { modelLabel: 'rust', diseaseId: 'disease-groundnut-rust' } },
+      ]);
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.cropSource).toBe('user_selected');
+      expect(result.cropNoticeEn).toContain('You picked Groundnut');
+      expect(result.cropNoticeEn).toContain('could not double-check');
+    });
+
+    it('does not trust the selected crop\'s model when its top two classes are too close', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.getOnDeviceCropIds).mockReturnValue(['crop-groundnut']);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.72, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+        { modelLabel: 'rust', confidence: 0.6, mapping: { modelLabel: 'rust', diseaseId: 'disease-groundnut-rust' } },
+      ]);
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.detected).toBe(false);
+      if (!result.detected) {
+        expect(result.reason).not.toBe('healthy');
+        expect(result.reason).toBe('provider_unavailable');
+      }
+    });
+
+    it('does not trust an on-device prediction between the old 0.5 and the new 0.7 threshold', async () => {
+      vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
+      vi.mocked(onDeviceRegistry.getOnDeviceCropIds).mockReturnValue(['crop-groundnut']);
+      vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([
+        { modelLabel: 'healthy_leaf', confidence: 0.6, mapping: { modelLabel: 'healthy_leaf', diseaseId: null, status: 'healthy' } },
+        { modelLabel: 'rust', confidence: 0.1, mapping: { modelLabel: 'rust', diseaseId: 'disease-groundnut-rust' } },
+      ]);
+
+      const result = await detectDisease('data:image/jpeg;base64,leafPhoto', 'leafPhoto', {
+        selectedCropId: 'crop-groundnut',
+      });
+
+      expect(result.detected).toBe(false);
+      if (!result.detected) expect(result.reason).toBe('provider_unavailable');
+    });
+
     it('reports healthy from the on-device model without fabricating a disease', async () => {
       vi.mocked(onDeviceRegistry.hasOnDeviceModel).mockReturnValue(true);
       vi.mocked(onDeviceRegistry.classifyWithOnDeviceModel).mockResolvedValue([

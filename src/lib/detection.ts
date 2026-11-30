@@ -5,7 +5,23 @@ import { createFallbackDiagnosis } from './ai/validator';
 import { hasOnDeviceModel, classifyWithOnDeviceModel, getOnDeviceCropIds } from './ai/onDeviceRegistry';
 import { getCropKnowledge } from './knowledge';
 
-export interface DetectionSuccess {
+/**
+ * Where the crop name on an on-device (offline) result came from. The per-crop on-device
+ * models cannot tell what plant a photo shows (they have no "not this crop" class), so the
+ * UI must never present either of these as an identification:
+ *  - 'user_selected': the farmer picked the crop and that crop's model was run on that basis.
+ *  - 'offline_guess': no usable result for a picked crop, so the app tried the other crops'
+ *    models and one of them was confident.
+ */
+export type CropSource = 'user_selected' | 'offline_guess';
+
+interface CropProvenanceFields {
+  cropSource?: CropSource;
+  /** Notice the result screen shows prominently, e.g. "could not double-check the plant". */
+  cropNoticeEn?: string;
+}
+
+export interface DetectionSuccess extends CropProvenanceFields {
   detected: true;
   cropId: string;
   diseaseId: string;
@@ -16,7 +32,7 @@ export interface DetectionSuccess {
   normalizedDiagnosis?: NormalizedDiagnosis;
 }
 
-export interface DetectionFailure {
+export interface DetectionFailure extends CropProvenanceFields {
   detected: false;
   reason: DetectionFailureReason;
   messageEn: string;
@@ -157,10 +173,30 @@ function analyzeImageViaCanvas(imageUri: string): Promise<PixelEvaluation> {
  * A top on-device prediction below this confidence is treated as "not sure enough" and
  * falls through to the offline sweep instead. Not a measured threshold -- these models have
  * no accuracy baseline against real AP field photos yet -- just a conservative placeholder
- * above random-chance for their (small, 4-6 class) output spaces. Revisit once real usage
- * data exists.
+ * above random-chance for their (small, 3-5 class) output spaces. Raised from 0.5 on
+ * 2026-11-30 after a real non-groundnut leaf scanned with "Groundnut" selected came back
+ * "Groundnut - Crop Appears Healthy": with so few classes and softmax output, 0.5 was far too
+ * easy to clear on a photo the model was never trained to see. Revisit once real usage data
+ * exists.
  */
-const ON_DEVICE_CONFIDENCE_THRESHOLD = 0.5;
+const ON_DEVICE_CONFIDENCE_THRESHOLD = 0.7;
+
+/**
+ * The top prediction must also beat the runner-up by at least this much. Two classes close
+ * together means the model is torn, which is what tends to happen on photos outside its
+ * training data.
+ */
+const ON_DEVICE_MIN_MARGIN = 0.2;
+
+/** Marks an on-device result so the UI shows where the crop name came from, with a warning. */
+function withCropProvenance(result: DetectionResult, source: CropSource): DetectionResult {
+  const name = result.cropNameEn || 'the selected crop';
+  const cropNoticeEn =
+    source === 'user_selected'
+      ? `You picked ${name}. This offline result could not double-check that the photo really is ${name}, so it assumes it is. If the plant is not ${name}, ignore this result and scan again with internet, or with the right crop.`
+      : `There was no internet, so the app guessed the crop (${name}) with its offline models. It could not double-check the plant. If this is not ${name}, ignore this result and scan again with internet.`;
+  return { ...result, cropSource: source, cropNoticeEn };
+}
 
 /**
  * Runs the crop's on-device TFLite classifier when one exists and the farmer told us which
@@ -174,7 +210,9 @@ async function runOnDeviceDetection(cropId: string, imageUri: string): Promise<D
     if (!predictions || predictions.length === 0) return null;
 
     const top = predictions[0];
+    const runnerUpConfidence = predictions[1]?.confidence ?? 0;
     if (top.confidence < ON_DEVICE_CONFIDENCE_THRESHOLD) return null;
+    if (top.confidence - runnerUpConfidence < ON_DEVICE_MIN_MARGIN) return null;
 
     const crop = getCropKnowledge(cropId);
     const cropNameEn = crop?.name_en;
@@ -311,7 +349,7 @@ export async function detectDisease(
   // this crop, the top prediction isn't confident enough, or the farmer skipped crop selection.
   if (options?.selectedCropId && hasOnDeviceModel(options.selectedCropId)) {
     const onDeviceResult = await runOnDeviceDetection(options.selectedCropId, imageUri);
-    if (onDeviceResult) return onDeviceResult;
+    if (onDeviceResult) return withCropProvenance(onDeviceResult, 'user_selected');
   }
 
   // 2. Client-side pixel quality pre-screening
@@ -335,7 +373,7 @@ export async function detectDisease(
   // a crop already tried at step 1b. This is the offline path: the online photo diagnosis is
   // the Claude-powered `diagnose-plant` Edge Function, called from ScanScreen before this.
   const sweepResult = await runOnDeviceFallbackSweep(imageUri, options?.selectedCropId);
-  if (sweepResult) return sweepResult;
+  if (sweepResult) return withCropProvenance(sweepResult, 'offline_guess');
 
   // 4. No on-device model recognized the photo confidently. Say so plainly and point to the
   // online scan, which identifies any plant.

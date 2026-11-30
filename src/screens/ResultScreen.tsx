@@ -68,8 +68,21 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
     failureReason = 'not_crop',
     messageEn,
     cropNameEn,
+    cropSource,
+    cropNoticeEn,
     isDemoSample = false,
   } = scanData;
+
+  // Offline on-device results: the crop name is the farmer's pick or an offline guess, not
+  // something identified in the photo -- label it that way and show the warning.
+  const cropPrefix =
+    cropSource === 'user_selected' ? 'Selected crop: ' : cropSource === 'offline_guess' ? 'Offline guess: ' : '';
+  const cropNoticeCard = cropNoticeEn ? (
+    <div className="card" style={{ borderLeft: '4px solid #F57C00', background: '#FFF8E1' }}>
+      <h4 className="card-title" style={{ color: '#E65100' }}>⚠️ Check the crop</h4>
+      <p className="card-body" style={{ color: '#5D4037', fontSize: '13px', lineHeight: '1.5' }}>{cropNoticeEn}</p>
+    </div>
+  ) : null;
 
   const [selectedCropId, setSelectedCropId] = useState<string | undefined>(cropId);
   const [selectedDiseaseId, setSelectedDiseaseId] = useState<string | undefined>(diseaseId);
@@ -453,7 +466,9 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
           </div>
 
           <h2 className="disease-title">{titleText}</h2>
-          {secondaryTitle && <h3 className="disease-title-secondary">{secondaryTitle}</h3>}
+          {secondaryTitle && <h3 className="disease-title-secondary">{cropPrefix + secondaryTitle}</h3>}
+
+          {cropNoticeCard}
 
           <div className="card unrecognized-card">
             <h4 className="card-title">
@@ -677,10 +692,12 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
           )}
         </div>
 
-        <span className="crop-label">{crop.name_en}</span>
+        <span className="crop-label">{crop.id === cropId ? cropPrefix : ''}{crop.name_en}</span>
         <h2 className="disease-title">
           {disease.name_en}
         </h2>
+
+        {crop.id === cropId && cropNoticeCard}
 
         {diseaseKnowledge && (
           <p className="pathogen-text">
