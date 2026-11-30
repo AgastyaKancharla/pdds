@@ -287,7 +287,6 @@ export const DiagnosisScreen: React.FC<DiagnosisScreenProps> = ({
             This is an AI-assisted first opinion from a single photo, not a confirmed diagnosis. Before using any
             pesticide or chemical, confirm with your local agriculture extension office or a plant clinic, and always
             follow the product label and local rules.
-            {state.model ? ` · Analysed by ${state.model.replace(/-/g, ' ')}` : ''}
             {typeof state.scansRemainingToday === 'number' ? ` · ${state.scansRemainingToday} scans left today` : ''}
           </p>
         </div>
